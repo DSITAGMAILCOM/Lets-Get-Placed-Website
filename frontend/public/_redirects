@@ -1,0 +1,2 @@
+/api/*  https://lets-get-placed-website.onrender.com/api/:splat  200!
+/*      /index.html                                              200
