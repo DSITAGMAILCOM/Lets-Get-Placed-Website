@@ -44,7 +44,7 @@ except ImportError:
 
 
 def load_env():
-    env = {}
+    env = dict(os.environ)
     root_dir = Path(__file__).resolve()
     candidates = [root_dir.parents[i] / ".env" for i in (3, 1, 2) if i < len(root_dir.parents)]
     for env_path in candidates:
@@ -2101,8 +2101,23 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._send_json(204, {})
 
+    def do_HEAD(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/api/health"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_GET(self):
-        if self.path == "/api/health":
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            self._send_json(200, {"ok": True, "service": "Let's Get Placed API Server"})
+            return
+        if path == "/api/health":
             env = load_env()
             self._send_json(200, {
                 "ok": True,
@@ -2200,7 +2215,8 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("EMAIL_SERVER_PORT", "8001"))
-    server = ThreadingHTTPServer(("127.0.0.1", port), ApiHandler)
-    print(f"Let's Get Placed API Server listening on http://127.0.0.1:{port}", flush=True)
+    host = os.environ.get("HOST") or os.environ.get("EMAIL_SERVER_HOST") or "0.0.0.0"
+    port = int(os.environ.get("PORT") or os.environ.get("EMAIL_SERVER_PORT") or "8001")
+    server = ThreadingHTTPServer((host, port), ApiHandler)
+    print(f"Let's Get Placed API Server listening on http://{host}:{port}", flush=True)
     server.serve_forever()
