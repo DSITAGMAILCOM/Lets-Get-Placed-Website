@@ -19,32 +19,21 @@ const normalizeBackendUrl = (url) => {
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 };
 
-if (!rawBackendUrl) {
-  if (process.env.NETLIFY === 'true') {
-    console.error(
-      'ERROR: Missing RENDER_BACKEND_URL environment variable in Netlify.\n' +
-        'Add RENDER_BACKEND_URL = https://<your-render-service>.onrender.com under Netlify Site configuration -> Environment variables, then redeploy.'
-    );
-    process.exit(1);
-  }
-  console.warn(
-    'Skipping _redirects API proxy rule (set RENDER_BACKEND_URL to generate Netlify /api/* proxy).'
-  );
-  process.exit(0);
-}
-
-const backendBase = normalizeBackendUrl(rawBackendUrl);
-
 if (!existsSync(distDir)) {
   mkdirSync(distDir, { recursive: true });
 }
 
-const redirectsContent = [
-  `# Auto-generated during Netlify build`,
-  `/api/*  ${backendBase}/api/:splat  200!`,
-  `/*      /index.html                200`,
-  '',
-].join('\n');
+const lines = ['# Auto-generated during Netlify build'];
 
-writeFileSync(resolve(distDir, '_redirects'), redirectsContent, 'utf8');
-console.log(`Generated dist/_redirects proxying /api/* -> ${backendBase}/api/:splat`);
+if (rawBackendUrl) {
+  const backendBase = normalizeBackendUrl(rawBackendUrl);
+  lines.push(`/api/*  ${backendBase}/api/:splat  200!`);
+  console.log(`Generated dist/_redirects proxying /api/* -> ${backendBase}/api/:splat`);
+} else {
+  console.warn(
+    'WARN: RENDER_BACKEND_URL is not set; skipping /api/* proxy rewrite in dist/_redirects. Set RENDER_BACKEND_URL in Netlify Site configuration -> Environment variables and redeploy.'
+  );
+}
+
+lines.push('/*      /index.html                200', '');
+writeFileSync(resolve(distDir, '_redirects'), lines.join('\n'), 'utf8');
