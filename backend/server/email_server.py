@@ -29,6 +29,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
@@ -43,7 +44,14 @@ except ImportError:
     CA_FILE = "/etc/ssl/cert.pem"
 
 
+_ENV_CACHE = None
+_SSL_CONTEXT_CACHE = None
+
+
 def load_env():
+    global _ENV_CACHE
+    if _ENV_CACHE is not None:
+        return _ENV_CACHE
     env = dict(os.environ)
     root_dir = Path(__file__).resolve()
     candidates = [root_dir.parents[i] / ".env" for i in (3, 1, 2) if i < len(root_dir.parents)]
@@ -55,14 +63,18 @@ def load_env():
                     continue
                 k, v = s.split("=", 1)
                 env[k.strip()] = v.strip().strip('"').strip("'")
+    _ENV_CACHE = env
     return env
 
 
 def ssl_context():
-    ctx = ssl.create_default_context()
-    if CA_FILE and os.path.exists(CA_FILE):
-        ctx.load_verify_locations(cafile=CA_FILE)
-    return ctx
+    global _SSL_CONTEXT_CACHE
+    if _SSL_CONTEXT_CACHE is None:
+        ctx = ssl.create_default_context()
+        if CA_FILE and os.path.exists(CA_FILE):
+            ctx.load_verify_locations(cafile=CA_FILE)
+        _SSL_CONTEXT_CACHE = ctx
+    return _SSL_CONTEXT_CACHE
 
 
 PASSWORD_HASH_ITERATIONS = 600_000
@@ -1215,7 +1227,7 @@ def neon_sql(query: str, params: list | None = None) -> dict:
     encoded_body = json.dumps(body).encode("utf-8")
 
     last_exc: Exception | None = None
-    for attempt in range(4):
+    for attempt in range(3):
         req = urllib.request.Request(
             endpoint,
             data=encoded_body,
@@ -1227,19 +1239,19 @@ def neon_sql(query: str, params: list | None = None) -> dict:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, context=ssl_context(), timeout=25) as resp:
+            with urllib.request.urlopen(req, context=ssl_context(), timeout=12) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="ignore")
             last_exc = RuntimeError(f"Neon SQL HTTP {exc.code}: {detail}")
-            if exc.code in (502, 503, 504, 429) and attempt < 3:
-                time.sleep(0.35 * (2 ** attempt))
+            if exc.code in (502, 503, 504, 429) and attempt < 2:
+                time.sleep(0.2 * (2 ** attempt))
                 continue
             raise last_exc from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             last_exc = RuntimeError(f"Neon SQL connection error: {exc}")
-            if attempt < 3:
-                time.sleep(0.35 * (2 ** attempt))
+            if attempt < 2:
+                time.sleep(0.2 * (2 ** attempt))
                 continue
             raise last_exc from exc
 
@@ -1477,20 +1489,28 @@ def upsert_neon_application(app: dict):
     )
 
 
-def handle_db_state_get() -> dict:
-    adms = neon_sql("SELECT external_id, name, email, status, last_login_at, created_at FROM admins ORDER BY id ASC;").get("rows", [])
-    comps = neon_sql("SELECT external_id, contact_name, email, company_name, status, last_login_at, created_at FROM companies ORDER BY id ASC;").get("rows", [])
-    studs = neon_sql(
-        """
-        SELECT external_id, name, anonymized_id, email, phone, branch, branch_code, batch, cgpa, backlogs,
-               github_url, portfolio_url, resume_verified, indexed_in_faiss, status,
-               verified_skills, education, experiences, projects, resume_chunks, chunk_embeddings,
-               raw_resume_text, resume_pdf_name, resume_pdf_base64, last_login_at, created_at
-        FROM students ORDER BY id ASC;
-        """
-    ).get("rows", [])
-    jobs = neon_sql("SELECT * FROM company_jobs ORDER BY id ASC;").get("rows", [])
-    apps = neon_sql("SELECT * FROM student_applications ORDER BY id ASC;").get("rows", [])
+def handle_db_state_get(include_pdf: bool = False) -> dict:
+    pdf_col = ", resume_pdf_base64" if include_pdf else ""
+    queries = {
+        "adms": "SELECT external_id, name, email, status, last_login_at, created_at FROM admins ORDER BY id ASC;",
+        "comps": "SELECT external_id, contact_name, email, company_name, status, last_login_at, created_at FROM companies ORDER BY id ASC;",
+        "studs": (
+            "SELECT external_id, name, anonymized_id, email, phone, branch, branch_code, batch, cgpa, backlogs, "
+            "github_url, portfolio_url, resume_verified, indexed_in_faiss, status, "
+            "verified_skills, education, experiences, projects, resume_chunks, chunk_embeddings, "
+            f"raw_resume_text, resume_pdf_name{pdf_col}, last_login_at, created_at "
+            "FROM students ORDER BY id ASC;"
+        ),
+        "jobs": "SELECT * FROM company_jobs ORDER BY id ASC;",
+        "apps": "SELECT * FROM student_applications ORDER BY id ASC;",
+    }
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = {k: pool.submit(neon_sql, q) for k, q in queries.items()}
+        adms = futures["adms"].result().get("rows", [])
+        comps = futures["comps"].result().get("rows", [])
+        studs = futures["studs"].result().get("rows", [])
+        jobs = futures["jobs"].result().get("rows", [])
+        apps = futures["apps"].result().get("rows", [])
 
     if not adms and not comps and not studs:
         return {"ok": True, "state": None}
@@ -1598,31 +1618,25 @@ def handle_db_state_get() -> dict:
 def handle_db_sync(payload: dict) -> dict:
     state = payload.get("state") or {}
     errors = []
+    tasks = []
     for a in state.get("admins") or []:
-        try:
-            upsert_neon_admin(a)
-        except Exception as exc:
-            errors.append(f"admin:{a.get('email')}:{exc}")
+        tasks.append((f"admin:{a.get('email')}", upsert_neon_admin, a))
     for c in state.get("recruiters") or []:
-        try:
-            upsert_neon_company(c)
-        except Exception as exc:
-            errors.append(f"company:{c.get('email')}:{exc}")
+        tasks.append((f"company:{c.get('email')}", upsert_neon_company, c))
     for s in state.get("students") or []:
-        try:
-            upsert_neon_student(s)
-        except Exception as exc:
-            errors.append(f"student:{s.get('email')}:{exc}")
+        tasks.append((f"student:{s.get('email')}", upsert_neon_student, s))
     for j in state.get("jobs") or []:
-        try:
-            upsert_neon_job(j)
-        except Exception as exc:
-            errors.append(f"job:{j.get('id')}:{exc}")
+        tasks.append((f"job:{j.get('id')}", upsert_neon_job, j))
     for ap in state.get("applications") or []:
-        try:
-            upsert_neon_application(ap)
-        except Exception as exc:
-            errors.append(f"app:{ap.get('id')}:{exc}")
+        tasks.append((f"app:{ap.get('id')}", upsert_neon_application, ap))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [(label, pool.submit(fn, item)) for label, fn, item in tasks]
+        for label, fut in futs:
+            try:
+                fut.result()
+            except Exception as exc:
+                errors.append(f"{label}:{exc}")
     if errors:
         return {"ok": False, "errors": errors}
     return {"ok": True}
@@ -1631,14 +1645,18 @@ def handle_db_sync(payload: dict) -> dict:
 def handle_db_login(payload: dict) -> dict:
     email = str(payload.get("email", "")).strip().lower()
     password = str(payload.get("password", ""))
-    for table, role in (("students", "STUDENT"), ("companies", "RECRUITER"), ("admins", "ADMIN")):
-        cols = "external_id, name, email, password_hash, status"
-        if table == "students":
-            cols = "external_id, name, email, phone, password_hash, status"
-        elif table == "companies":
-            cols = "external_id, contact_name AS name, email, password_hash, company_name, status"
-        res = neon_sql(f"SELECT {cols} FROM {table} WHERE LOWER(email) = $1 LIMIT 1;", [email])
-        rows = res.get("rows", [])
+    specs = (
+        ("students", "STUDENT", "external_id, name, email, phone, password_hash, status"),
+        ("companies", "RECRUITER", "external_id, contact_name AS name, email, password_hash, company_name, status"),
+        ("admins", "ADMIN", "external_id, name, email, password_hash, status"),
+    )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [
+            (table, role, pool.submit(neon_sql, f"SELECT {cols} FROM {table} WHERE LOWER(email) = $1 LIMIT 1;", [email]))
+            for table, role, cols in specs
+        ]
+        results = [(table, role, fut.result().get("rows", [])) for table, role, fut in futures]
+    for table, role, rows in results:
         if rows:
             row = rows[0]
             stored_password = str(row.get("password_hash") or "")
@@ -2074,6 +2092,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
@@ -2129,7 +2148,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "jwtEnabled": True,
             })
             return
-        if self.path == "/api/auth/session":
+        if path == "/api/auth/session":
             try:
                 token = self._extract_session_token()
                 session_res = verify_jwt_session(token) if token else None
@@ -2141,15 +2160,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(500, {"ok": False, "authenticated": False, "error": str(exc)})
             return
-        if self.path == "/api/voice-agent/calls":
+        if path == "/api/voice-agent/calls":
             try:
                 self._send_json(200, handle_voice_agent_calls_list())
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
-        if self.path == "/api/db/state":
+        if path == "/api/db/state":
             try:
-                self._send_json(200, handle_db_state_get())
+                include_pdf = "includePdf=1" in self.path
+                self._send_json(200, handle_db_state_get(include_pdf=include_pdf))
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
             return
@@ -2157,44 +2177,45 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            path = self.path.split("?", 1)[0]
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
             payload = json.loads(raw)
 
-            if self.path == "/api/send-offer-email":
+            if path == "/api/send-offer-email":
                 self._send_json(200, send_real_email(payload))
-            elif self.path == "/api/send-assessment-email":
+            elif path == "/api/send-assessment-email":
                 self._send_json(200, send_assessment_email(payload))
-            elif self.path == "/api/google-sheet/push":
+            elif path == "/api/google-sheet/push":
                 self._send_json(200, push_to_google_sheet(payload))
-            elif self.path == "/api/voice-agent/call-from-sheet":
+            elif path == "/api/voice-agent/call-from-sheet":
                 self._send_json(200, handle_voice_call_from_sheet(payload))
-            elif self.path == "/api/ai/student-diagnostics":
+            elif path == "/api/ai/student-diagnostics":
                 self._send_json(200, run_groq_student_diagnostics(payload))
-            elif self.path == "/api/ai/rewrite-bullet":
+            elif path == "/api/ai/rewrite-bullet":
                 self._send_json(200, run_groq_bullet_rewrite(payload))
-            elif self.path == "/api/ai/parse-resume":
+            elif path == "/api/ai/parse-resume":
                 self._send_json(200, run_groq_parse_resume(payload))
-            elif self.path == "/api/ai/detect-plagiarism":
+            elif path == "/api/ai/detect-plagiarism":
                 self._send_json(200, handle_detect_plagiarism(payload))
-            elif self.path == "/api/ai/recruiter-agent":
+            elif path == "/api/ai/recruiter-agent":
                 self._send_json(200, run_groq_recruiter_agent(payload))
-            elif self.path == "/api/audit-github":
+            elif path == "/api/audit-github":
                 self._send_json(200, {"ok": True, "results": audit_github_urls(payload.get("urls", []))})
-            elif self.path == "/api/db/sync":
+            elif path == "/api/db/sync":
                 self._send_json(200, handle_db_sync(payload))
-            elif self.path == "/api/db/login":
+            elif path == "/api/db/login":
                 res = handle_db_login(payload)
                 if res.get("ok") and res.get("token"):
                     cookie = f"{JWT_COOKIE_NAME}={res['token']}; HttpOnly; Path=/; SameSite=Lax; Max-Age={JWT_TTL_SECONDS}"
                     self._send_json(200, res, cookies=[cookie])
                 else:
                     self._send_json(401, res)
-            elif self.path == "/api/db/register":
+            elif path == "/api/db/register":
                 res = handle_db_register(payload)
                 cookie = f"{JWT_COOKIE_NAME}={res['token']}; HttpOnly; Path=/; SameSite=Lax; Max-Age={JWT_TTL_SECONDS}"
                 self._send_json(201, res, cookies=[cookie])
-            elif self.path == "/api/auth/logout":
+            elif path == "/api/auth/logout":
                 token = self._extract_session_token(payload)
                 revoked = revoke_jwt_session(token) if token else False
                 clear_cookie = f"{JWT_COOKIE_NAME}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
@@ -2214,9 +2235,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         print(f"[api_server] {format % args}", flush=True)
 
 
+class ApiServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
 if __name__ == "__main__":
     host = os.environ.get("HOST") or os.environ.get("EMAIL_SERVER_HOST") or "0.0.0.0"
     port = int(os.environ.get("PORT") or os.environ.get("EMAIL_SERVER_PORT") or "8001")
-    server = ThreadingHTTPServer((host, port), ApiHandler)
+    server = ApiServer((host, port), ApiHandler)
     print(f"Let's Get Placed API Server listening on http://{host}:{port}", flush=True)
     server.serve_forever()

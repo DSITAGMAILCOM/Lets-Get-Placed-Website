@@ -33,6 +33,7 @@ export function App() {
   const [applications, setApplications] = useState(INITIAL_APPLICATIONS);
   const neonHydratedRef = useRef(false);
   const lastMutationAtRef = useRef(0);
+  const lastSyncedSnapshotRef = useRef('');
   const [emailStatusByKey, setEmailStatusByKey] = useState({});
   const [portalTab, setPortalTab] = useState('default');
 
@@ -80,11 +81,32 @@ export function App() {
         const data = await parseJsonResponse(res);
         if (!active) return;
         if (data?.ok && data.state) {
-          if (Array.isArray(data.state.admins) && data.state.admins.length) setAdmins(data.state.admins);
-          if (Array.isArray(data.state.students) && data.state.students.length) setStudents(data.state.students);
-          if (Array.isArray(data.state.recruiters) && data.state.recruiters.length) setRecruiters(data.state.recruiters);
-          if (Array.isArray(data.state.jobs) && data.state.jobs.length) setJobs(data.state.jobs);
-          if (Array.isArray(data.state.applications) && data.state.applications.length) setApplications(data.state.applications);
+          const nextAdmins =
+            Array.isArray(data.state.admins) && data.state.admins.length ? data.state.admins : INITIAL_ADMINS;
+          const nextStudents =
+            Array.isArray(data.state.students) && data.state.students.length ? data.state.students : INITIAL_STUDENTS;
+          const nextRecruiters =
+            Array.isArray(data.state.recruiters) && data.state.recruiters.length
+              ? data.state.recruiters
+              : INITIAL_RECRUITERS;
+          const nextJobs =
+            Array.isArray(data.state.jobs) && data.state.jobs.length ? data.state.jobs : INITIAL_JOBS;
+          const nextApps =
+            Array.isArray(data.state.applications) && data.state.applications.length
+              ? data.state.applications
+              : INITIAL_APPLICATIONS;
+          lastSyncedSnapshotRef.current = JSON.stringify({
+            admins: nextAdmins,
+            students: nextStudents,
+            recruiters: nextRecruiters,
+            jobs: nextJobs,
+            applications: nextApps,
+          });
+          setAdmins(nextAdmins);
+          setStudents(nextStudents);
+          setRecruiters(nextRecruiters);
+          setJobs(nextJobs);
+          setApplications(nextApps);
         } else {
           await fetch('/api/db/sync', {
             method: 'POST',
@@ -136,9 +158,12 @@ export function App() {
     };
   }, []);
 
-  // Auto-persist all portal changes (users, jobs, applications) to Neon PostgreSQL & notify open tabs
+  // Auto-persist only genuine mutations to Neon PostgreSQL & notify open tabs
   useEffect(() => {
     if (!neonHydratedRef.current) return;
+    const serialized = JSON.stringify({ admins, students, recruiters, jobs, applications });
+    if (serialized === lastSyncedSnapshotRef.current) return;
+    lastSyncedSnapshotRef.current = serialized;
     lastMutationAtRef.current = Date.now();
     const timer = setTimeout(() => {
       fetch('/api/db/sync', {
