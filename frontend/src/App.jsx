@@ -9,6 +9,7 @@ import {
 } from './data/mockData';
 import { computeHybridMatch } from './utils/matchingEngine';
 import { normalizeIndianPhone } from './utils/phone';
+import { parseJsonResponse } from './utils/api';
 import { TopBar } from './components/TopBar';
 import { AuthView } from './components/AuthView';
 import { StudentPortal } from './components/StudentPortal';
@@ -76,7 +77,7 @@ export function App() {
     const hydrateFromNeon = async () => {
       try {
         const res = await fetch('/api/db/state');
-        const data = await res.json();
+        const data = await parseJsonResponse(res);
         if (!active) return;
         if (data?.ok && data.state) {
           if (Array.isArray(data.state.admins) && data.state.admins.length) setAdmins(data.state.admins);
@@ -272,7 +273,7 @@ export function App() {
       credentials: 'same-origin',
       headers: hasJwt ? { Authorization: `Bearer ${storedToken}` } : {},
     })
-      .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
+      .then((res) => parseJsonResponse(res).then((data) => ({ ok: res.ok, data })))
       .then(({ ok, data }) => {
         if (!mounted) return;
         if (ok && data?.authenticated && data.user) {
@@ -342,7 +343,7 @@ export function App() {
         credentials: 'same-origin',
         body: JSON.stringify({ user: { ...user, password: password || '' } }),
       });
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
       if (!response.ok || !data?.ok) {
         throw new Error(data?.error || 'Account registration failed.');
       }

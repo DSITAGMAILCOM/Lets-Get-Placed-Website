@@ -23,6 +23,7 @@ import {
   Circle,
 } from 'lucide-react';
 import { Modal, CompanyLogo } from './ui/Primitives';
+import { parseJsonResponse } from '../utils/api';
 import { normalizeIndianPhone } from '../utils/phone';
 
 const POPULAR_TAGS = ['Python', 'FastAPI', 'React', 'Kubernetes', 'TypeScript'];
@@ -463,7 +464,7 @@ export function AuthView({
         credentials: 'same-origin',
         body: JSON.stringify({ email: email.trim(), password }),
       });
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
       if (!response.ok || !data?.ok || !data.user) {
         throw new Error(data?.error || 'Login failed. Please try again.');
       }
