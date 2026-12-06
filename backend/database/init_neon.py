@@ -11,15 +11,17 @@ from pathlib import Path
 
 
 def load_conn_string() -> str:
-    env_file = Path(__file__).resolve().parents[2] / ".env"
+    resolved = Path(__file__).resolve()
+    candidates = [resolved.parents[i] / ".env" for i in (3, 1, 2) if i < len(resolved.parents)]
     env = {}
-    if env_file.exists():
-        for line in env_file.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
+    for env_file in candidates:
+        if env_file.exists():
+            for line in env_file.read_text().splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
     conn = env.get("DATABASE_URL") or env.get("NEON_CONNECTION_STRING") or os.environ.get("NEON_CONNECTION_STRING", "")
     if not conn:
         raise RuntimeError("Missing NEON_CONNECTION_STRING or DATABASE_URL in .env")

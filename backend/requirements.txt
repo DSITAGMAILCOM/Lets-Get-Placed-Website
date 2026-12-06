@@ -1,0 +1,10 @@
+# Core backend server (email_server.py) and resume pipeline (resume_pipeline.py)
+# run on Python 3 standard library modules (http.server, urllib, smtplib, hashlib, etc.).
+# Optional packages below enable enhanced PDF parsing, text splitting, and TLS CA bundles:
+certifi
+pypdf
+pdfminer.six
+pdfplumber
+PyPDF2
+langchain-text-splitters
+langchain-core

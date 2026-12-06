@@ -46,7 +46,8 @@ except ImportError:
 def load_env():
     env = {}
     root_dir = Path(__file__).resolve()
-    for env_path in (root_dir.parents[2] / ".env", root_dir.parents[1] / ".env"):
+    candidates = [root_dir.parents[i] / ".env" for i in (3, 1, 2) if i < len(root_dir.parents)]
+    for env_path in candidates:
         if env_path.exists():
             for line in env_path.read_text().splitlines():
                 s = line.strip()
